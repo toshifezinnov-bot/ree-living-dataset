@@ -1,9 +1,13 @@
 name: REE Living Dataset Harvester
 
 on:
-  workflow_dispatch:  # Lets you click "Run workflow" manually anytime
+  workflow_dispatch:  # Manual "Run workflow" button anytime you want an extra batch
   schedule:
-    - cron: '0 2 * * *'  # Runs automatically every day at 02:00 UTC (07:30 AM IST)
+    - cron: '37 */6 * * *'  # Runs automatically 4 times/day (00:37, 06:37, 12:37, 18:37 UTC)
+
+concurrency:
+  group: ree-harvester
+  cancel-in-progress: false  # Queues overlapping runs safely so git push never conflicts
 
 jobs:
   harvest-and-extract:
@@ -22,13 +26,13 @@ jobs:
       - name: 3. Install dependencies
         run: pip install -r requirements.txt
 
-      - name: 4. Discover & Triage New Papers
+      - name: 4. Discover & Triage Next Unseen OpenAlex Page
         env:
           OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python scripts/discover_and_triage.py
 
-      - name: 5. Extract 47-Column Data + Build Clickable Paper Index
+      - name: 5. Extract Up to 5 Papers into 47-Column CSV + Paper Index
         env:
           OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -40,5 +44,5 @@ jobs:
           git config user.name "REE Harvester Bot"
           git config user.email "bot@users.noreply.github.com"
           git add data/
-          git diff --staged --quiet || git commit -m "data: 47-col REE harvest + review index"
+          git diff --staged --quiet || git commit -m "data: automated 47-col REE harvest"
           git push
