@@ -1,67 +1,250 @@
 import csv
 import json
 import os
+import re
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 import requests
-from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 
-# --- 1. CONFIG & SECRETS FROM PROCESS RAM ---
+# --- 1. SECRETS & FILE PATHS ---
 OPENALEX_API_KEY = os.environ["OPENALEX_API_KEY"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 
 DATA_DIR = "data"
 CANDIDATES_PATH = os.path.join(DATA_DIR, "candidates.csv")
-EXTRACTED_LEDGER = os.path.join(DATA_DIR, "extracted_ids.json")
+EXTRACTED_LEDGER = os.path.join(DATA_DIR, "extracted_ids_47col.json")
 MASTER_CSV = os.path.join(DATA_DIR, "ree_leaching_master.csv")
-REJECTED_CSV = os.path.join(DATA_DIR, "physics_rejected.csv")
+REJECTED_CSV = os.path.join(DATA_DIR, "physics_rejected_47col.csv")
+REVIEW_INDEX_CSV = os.path.join(DATA_DIR, "paper_review_index.csv")
+REVIEW_INDEX_MD = os.path.join(DATA_DIR, "paper_review_index.md")
 
-MAX_PAPERS_PER_RUN = 5          # Keeps free-tier quotas safe & runs fast
-MAX_INLINE_PDF_BYTES = 20 * 1024 * 1024  # 20 MB Gemini inline limit
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; REE-Research-Harvester/1.0)"}
+MAX_PAPERS_PER_RUN = 5
+MAX_INLINE_PDF_BYTES = 20 * 1024 * 1024
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; REE-Research-Harvester/2.0)"}
+
+# --- 2. EXACT FROZEN 47-COLUMN ORDER (1-TO-1 MATCH WITH NOTEBOOKLM) ---
+FROZEN_47_COLUMNS = [
+    "Reference_Citation",
+    "Journal_DOI_Link",
+    "Material_Type",
+    "Si_wt_pct",
+    "Al_wt_pct",
+    "Fe_wt_pct",
+    "REE_Element",
+    "REE_Feed_Content_ppb",
+    "REE_Recovery_pct",
+    "Temperature_C",
+    "pH_Initial",
+    "Lixiviant_Type",
+    "Lixiviant_Conc_mol_L",
+    "Liquid_Solid_Ratio_mL_g",
+    "Stirring_Speed_rpm",
+    "Leaching_Time_min",
+    "REE_Host_Form",
+    "Ca_wt_pct",
+    "P_wt_pct",
+    "Particle_Size_D50_um",
+    "Particle_Size_Cutoff_um",
+    "Pretreatment_Type",
+    "Additive_Type",
+    "Additive_Conc_g_L",
+    "Fe_Coextraction_pct",
+    "Al_Coextraction_pct",
+    "Process_Stage",
+    "Source_Locator",
+    "Extraction_Notes",
+    "Run_ID",
+    "Curve_or_Group_ID",
+    "Extraction_Provenance",
+    "Lixiviant_Conc_As_Reported",
+    "Pretreatment_Temp_C",
+    "Pretreatment_Time_min",
+    "pH_Final",
+    "Recovery_Definition",
+    "Lixiviant_Class",
+    "Extra_Feedstock_KV",
+    "Extra_Process_Chem_KV",
+    "Extra_Outputs_Selectivity_KV",
+    "LLM_Est_Cost_USD_per_kg_Feed",
+    "LLM_Dominant_Cost_Driver",
+    "LLM_REE_Electronic_Profile",
+    "LLM_Ligand_HSAB_Donor_Type",
+    "LLM_Dominant_Interaction_Mechanism",
+    "LLM_Thermodynamic_Limiting_Factor",
+]
+
+NUMERIC_COLUMNS = {
+    "Si_wt_pct", "Al_wt_pct", "Fe_wt_pct", "REE_Feed_Content_ppb", "REE_Recovery_pct",
+    "Temperature_C", "pH_Initial", "Lixiviant_Conc_mol_L", "Liquid_Solid_Ratio_mL_g",
+    "Stirring_Speed_rpm", "Leaching_Time_min", "Ca_wt_pct", "P_wt_pct",
+    "Particle_Size_D50_um", "Particle_Size_Cutoff_um", "Additive_Conc_g_L",
+    "Fe_Coextraction_pct", "Al_Coextraction_pct", "Pretreatment_Temp_C",
+    "Pretreatment_Time_min", "pH_Final", "LLM_Est_Cost_USD_per_kg_Feed",
+}
+
+REVIEW_INDEX_HEADERS = [
+    "openalex_id", "citation", "year", "waste_type", "title",
+    "doi_link", "pdf_link", "openalex_link", "rows_saved",
+    "rows_rejected", "engine_used", "status", "processed_utc"
+]
+
+# --- 3. MASTER 47-COLUMN EXTRACTION PROMPT (ANCHORED TO YOUR NOTEBOOKLM RULES) ---
+EXTRACTION_PROMPT = """You are a senior hydrometallurgy data engineer extracting wet-lab Rare Earth Element (REE) leaching trials for a machine learning dataset.
+
+Return a single JSON object with ONE key: "records", whose value is a list of experimental trial objects.
+Extract EVERY distinct experimental leaching run reported in tables and text (including suboptimal baseline runs—do NOT extract only the best condition).
+If the paper contains NO explicitly measured leaching recovery percentages (e.g., it only assumes 100% dissolution for ICP analytical digestion, or is a review paper), return {"records": []}.
+
+STRICT UNIT & FIELD RULES:
+- Use null (JSON null) whenever a numeric value is not reported. NEVER invent or guess unreported numbers.
+- Temperature_C: Celsius (convert K -> C; room temperature = 25).
+- Leaching_Time_min: minutes (convert hours * 60).
+- Lixiviant_Conc_mol_L: molarity in mol/L (M). Also preserve exact original text in Lixiviant_Conc_As_Reported (e.g., "2.0 M HCl" or "10 wt% H2SO4").
+- Liquid_Solid_Ratio_mL_g: Liquid-to-Solid ratio in mL/g (convert pulp density: 50 g/L -> 20 mL/g; 1:10 g/mL -> 10 mL/g).
+- REE_Feed_Content_ppb: convert ppm (mg/kg) * 1000, or wt% * 10000000.
+- pH_Initial and pH_Final: LEACHING stage pH ONLY (never downstream precipitation or solvent extraction pH).
+- Source_Locator: exact table, figure, or section reference so a human reviewer can verify the row in 10 seconds (e.g., "Table 2, Row 4" or "Section 3.2, Fig. 3").
+- is_explicit_measurement: boolean (true ONLY if recovery % is explicitly measured/reported; false if merely implied/assumed complete dissolution).
+- Extra_Feedstock_KV, Extra_Process_Chem_KV, Extra_Outputs_Selectivity_KV: semicolon-separated key=value pairs for extra details (e.g., "LOI_wt_pct=3.2;XRD_phase=monazite"), or "" if none.
+
+COLUMNS 42-47 (TECHNO-ECONOMIC & ELECTRONIC/INTERACTION ESTIMATES — ZERO TARGET LEAKAGE):
+For each row, estimate relative consumable cost and chemical descriptors using ONLY input conditions (NEVER divide cost by REE_Recovery_pct):
+- LLM_Est_Cost_USD_per_kg_Feed: Numeric float estimating batch consumable cost normalized per 1 kg of dry solid feedstock using these FIXED reference prices: inorganic mineral acids = $0.20/kg active acid; organic acids & chelating additives = $2.50/kg; salts = $0.30/kg; industrial electricity (heating + roasting + ultrasound) = $0.10/kWh.
+- LLM_Dominant_Cost_Driver: Choose ONE exact token: Primary_Acid, Chelating_or_Additive, Leaching_Heating, Thermal_Pretreatment, Agitation_or_Ultrasound.
+- LLM_REE_Electronic_Profile: Oxidation state, 4f configuration, and class (e.g., 4f3_Nd3+_LREE_hard_acid, 4f1_Ce3+/Ce4+_redox_active, 4f7_Gd3+_half_filled_HREE, Mixed_4f_TREE).
+- LLM_Ligand_HSAB_Donor_Type: Choose ONE exact token: Hard_O_donor, Monodentate_Halide, Borderline_N_donor, Mixed_O_N_chelator, Ionic_Liquid_or_DES, Bioleach_Metabolite_Mix.
+- LLM_Dominant_Interaction_Mechanism: Choose ONE exact token: Proton_Attack_Dissolution, Reductive_Leaching, Oxidative_Leaching, Fe_Chelation_Masking, Ion_Exchange_Desorption, Silica_Gelation_Inhibition.
+- LLM_Thermodynamic_Limiting_Factor: Choose ONE exact token: Acid_Concentration, Temperature_Kinetics, HCl_Volatilization_Loss, Silica_Passivation, Refractory_Lattice, Mass_Transfer_Mixing.
+
+REQUIRED JSON OBJECT KEYS FOR EACH ITEM IN "records":
+{
+  "records": [
+    {
+      "Material_Type": "string",
+      "Si_wt_pct": null,
+      "Al_wt_pct": null,
+      "Fe_wt_pct": null,
+      "REE_Element": "Nd",
+      "REE_Feed_Content_ppb": null,
+      "REE_Recovery_pct": 85.4,
+      "Temperature_C": 60.0,
+      "pH_Initial": null,
+      "Lixiviant_Type": "HCl",
+      "Lixiviant_Conc_mol_L": 2.0,
+      "Liquid_Solid_Ratio_mL_g": 20.0,
+      "Stirring_Speed_rpm": 400.0,
+      "Leaching_Time_min": 60.0,
+      "REE_Host_Form": "Nd2Fe14B_alloy",
+      "Ca_wt_pct": null,
+      "P_wt_pct": null,
+      "Particle_Size_D50_um": null,
+      "Particle_Size_Cutoff_um": 75.0,
+      "Pretreatment_Type": "Demagnetization_Milling",
+      "Additive_Type": "None",
+      "Additive_Conc_g_L": null,
+      "Fe_Coextraction_pct": null,
+      "Al_Coextraction_pct": null,
+      "Process_Stage": "Direct_Leaching",
+      "Source_Locator": "Table 2, Row 1",
+      "Extraction_Notes": "concise note",
+      "Curve_or_Group_ID": "Temp_Series_1",
+      "Lixiviant_Conc_As_Reported": "2.0 M HCl",
+      "Pretreatment_Temp_C": null,
+      "Pretreatment_Time_min": null,
+      "pH_Final": null,
+      "Recovery_Definition": "Leaching_Efficiency_pct",
+      "Lixiviant_Class": "Inorganic_Mineral_Acid",
+      "Extra_Feedstock_KV": "",
+      "Extra_Process_Chem_KV": "",
+      "Extra_Outputs_Selectivity_KV": "",
+      "LLM_Est_Cost_USD_per_kg_Feed": 0.45,
+      "LLM_Dominant_Cost_Driver": "Primary_Acid",
+      "LLM_REE_Electronic_Profile": "4f3_Nd3+_LREE_hard_acid",
+      "LLM_Ligand_HSAB_Donor_Type": "Monodentate_Halide",
+      "LLM_Dominant_Interaction_Mechanism": "Proton_Attack_Dissolution",
+      "LLM_Thermodynamic_Limiting_Factor": "Acid_Concentration",
+      "is_explicit_measurement": true
+    }
+  ]
+}
+"""
 
 
-# --- 2. STRICT HYDROMETALLURGY EXTRACTION SCHEMA ---
-class LeachingRecord(BaseModel):
-    target_ree: str = Field(description="Element symbol (e.g., Nd, Dy, Pr, La, Ce, Y) or Total_REE")
-    lixiviant: str = Field(description="Leaching agent formula/name (e.g., HCl, HNO3, H2SO4, Citric_Acid, DES)")
-    acid_conc_M: float | None = Field(default=None, description="Lixiviant concentration in mol/L (M). Null if not stated")
-    temp_C: float | None = Field(default=None, description="Leaching temperature in Celsius (convert K to C; room temp = 25)")
-    time_min: float | None = Field(default=None, description="Leaching residence time in minutes (convert hours * 60)")
-    ls_ratio_mL_g: float | None = Field(
-        default=None,
-        description="Liquid-to-Solid ratio in mL/g. Convert S/L (e.g., 10 g/L -> 100 mL/g; 1:20 g/mL -> 20 mL/g)"
-    )
-    leaching_pH: float | None = Field(default=None, description="Leaching pH ONLY (ignore precipitation/separation pH)")
-    pretreatment: str = Field(description="Pretreatment method (e.g., None, Roasting_800C, Alkali_Fusion, Demagnetization)")
-    extraction_efficiency_pct: float = Field(description="Measured REE leaching efficiency / recovery in % (0 to 100)")
-    source_evidence: str = Field(description="Exact table/section in paper (e.g., 'Table 2, row 3' or 'Section 3.1')")
+# --- 4. AUTO-ARCHIVE OLD 15-COLUMN CSV IF PRESENT ---
+def ensure_47col_master_csv():
+    if not os.path.exists(MASTER_CSV):
+        return
+    with open(MASTER_CSV, "r", encoding="utf-8") as f:
+        first_row = next(csv.reader(f), [])
+    if first_row != FROZEN_47_COLUMNS:
+        backup_path = os.path.join(DATA_DIR, "archive_old_15col_master.csv")
+        if os.path.exists(backup_path):
+            os.remove(backup_path)
+        os.rename(MASTER_CSV, backup_path)
+        print(f"Archived old {len(first_row)}-col CSV to {backup_path}. Starting fresh 47-col master CSV.")
 
 
-class PaperExtraction(BaseModel):
-    records: list[LeachingRecord]
+# --- 5. DEFENSIVE PARSING & PHYSICS GATE ---
+def to_float(val):
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s or s.lower() in {"null", "none", "na", "n/a", "nr", "nd", "-", "nan"}:
+        return None
+    s = s.replace(",", "")
+    m = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", s)
+    return float(m.group(0)) if m else None
 
 
-EXTRACTION_PROMPT = (
-    "You are a senior hydrometallurgy data engineer extracting experimental wet-lab "
-    "Rare Earth Element (REE) leaching runs for machine learning training.\n\n"
-    "RULES:\n"
-    "1. Extract EVERY distinct experimental run reported in tables and text—including "
-    "suboptimal baseline runs, NOT just the single best condition.\n"
-    "2. Standardize ALL units: temperature -> Celsius, time -> minutes, concentration -> mol/L (M), "
-    "and liquid-to-solid ratio -> mL/g (e.g., 50 g/L pulp density = 20 mL/g).\n"
-    "3. Capture LEACHING parameters only; ignore downstream solvent extraction or precipitation stages.\n"
-    "4. Never guess missing numbers—return null for unreported inputs.\n"
-    "5. If the paper reports no quantitative leaching efficiency percentages, return an empty list."
-)
+def parse_llm_json(raw_text: str) -> list[dict]:
+    txt = (raw_text or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt)
+        txt = re.sub(r"\s*```$", "", txt)
+    data = json.loads(txt)
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        recs = data.get("records", [])
+        return [x for x in recs if isinstance(x, dict)]
+    return []
 
 
-# --- 3. TWO-TIER PDF FETCHER WITH MAGIC-BYTE CHECK ---
+def check_physics(row: dict, is_explicit: bool) -> tuple[bool, str]:
+    if not is_explicit:
+        return False, "implied_not_explicitly_measured"
+    rec_pct = row.get("REE_Recovery_pct")
+    if rec_pct is None or not (0.0 <= rec_pct <= 100.0):
+        return False, f"invalid_recovery_pct={rec_pct}"
+    temp = row.get("Temperature_C")
+    if temp is not None and not (-10.0 <= temp <= 350.0):
+        return False, f"unphysical_temp_C={temp}"
+    t_min = row.get("Leaching_Time_min")
+    if t_min is not None and not (0.0 < t_min <= 43200.0):
+        return False, f"unphysical_time_min={t_min}"
+    conc = row.get("Lixiviant_Conc_mol_L")
+    if conc is not None and not (0.0 <= conc <= 20.0):
+        return False, f"unphysical_conc_M={conc}"
+    ls = row.get("Liquid_Solid_Ratio_mL_g")
+    if ls is not None and not (0.5 <= ls <= 2000.0):
+        return False, f"unphysical_LS_mL_g={ls}"
+    ph = row.get("pH_Initial")
+    if ph is not None and not (-2.0 <= ph <= 14.0):
+        return False, f"unphysical_pH_initial={ph}"
+    cost = row.get("LLM_Est_Cost_USD_per_kg_Feed")
+    if cost is not None and cost < 0.0:
+        return False, f"negative_cost={cost}"
+    return True, "ok"
+
+
+# --- 6. TWO-TIER PDF + GROBID XML FETCHERS ---
 def fetch_pdf_bytes(openalex_id: str, publisher_pdf_url: str) -> tuple[bytes | None, str]:
-    # Tier 1: Direct publisher OA link ($0 OpenAlex budget)
     if publisher_pdf_url:
         try:
             r = requests.get(publisher_pdf_url, headers=HEADERS, timeout=25)
@@ -70,92 +253,130 @@ def fetch_pdf_bytes(openalex_id: str, publisher_pdf_url: str) -> tuple[bytes | N
         except Exception:
             pass
 
-    # Tier 2: OpenAlex cleaned full-text PDF cache (~$0.01 of $1/day free budget)
-    oa_url = f"https://content.openalex.org/works/{openalex_id}.pdf?api_key={OPENALEX_API_KEY}"
+    oa_url = f"[https://content.openalex.org/works/](https://content.openalex.org/works/){openalex_id}.pdf?api_key={OPENALEX_API_KEY}"
     try:
         r = requests.get(oa_url, headers=HEADERS, timeout=35)
         if r.status_code == 200 and r.content[:5] == b"%PDF-" and len(r.content) <= MAX_INLINE_PDF_BYTES:
             return r.content, "openalex_cache"
-    except Exception as e:
-        print(f"  [WARN] OpenAlex PDF fetch failed for {openalex_id}: {e}")
-
+    except Exception:
+        pass
     return None, "unavailable"
 
 
-# --- 4. PRIMARY EXTRACTOR: GEMINI 3.8 FLASH NATIVE PDF VISION ---
-def extract_with_gemini_pdf(pdf_bytes: bytes) -> list[LeachingRecord]:
+def fetch_grobid_text(openalex_id: str, max_chars: int = 18000) -> str:
+    xml_url = f"[https://content.openalex.org/works/](https://content.openalex.org/works/){openalex_id}.grobid-xml?api_key={OPENALEX_API_KEY}"
+    try:
+        r = requests.get(xml_url, timeout=30)
+        if r.status_code != 200:
+            return ""
+        root = ET.fromstring(r.content)
+        plain = " ".join(" ".join(root.itertext()).split())
+        return plain[:max_chars]
+    except Exception:
+        return ""
+
+
+# --- 7. FREE-TIER MULTI-MODEL WATERFALL (GEMINI -> GROQ) ---
+def extract_with_gemini(pdf_bytes: bytes | None, xml_text: str) -> tuple[list[dict], str]:
     client = genai.Client(api_key=GEMINI_API_KEY)
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=[
-            types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
-            EXTRACTION_PROMPT,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=PaperExtraction,
-            temperature=0.0,
-        ),
+    contents = (
+        [types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"), EXTRACTION_PROMPT]
+        if pdf_bytes
+        else [f"{EXTRACTION_PROMPT}\n\nPAPER TEXT:\n{xml_text}"]
     )
-    parsed = response.parsed or PaperExtraction.model_validate_json(response.text)
-    return parsed.records
+    mode_tag = "PDF" if pdf_bytes else "XML"
+
+    for model_id in ["gemini-3.8-flash", "gemini-3.5-flash-lite"]:
+        try:
+            resp = client.models.generate_content(
+                model=model_id,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.0,
+                ),
+            )
+            return parse_llm_json(resp.text), f"Auto_GitHub_{model_id}_{mode_tag}"
+        except Exception as e:
+            print(f"    [WARN] {model_id} failed: {e}")
+    return [], ""
 
 
-# --- 5. FALLBACK EXTRACTOR: GROBID XML + GROQ FREE TIER (ZERO EXTRA SDK) ---
-def extract_with_groq_fallback(openalex_id: str) -> list[LeachingRecord]:
-    if not GROQ_API_KEY:
-        return []
+def extract_with_groq(xml_text: str) -> tuple[list[dict], str]:
+    if not GROQ_API_KEY or not xml_text:
+        return [], ""
 
-    xml_url = f"https://content.openalex.org/works/{openalex_id}.grobid-xml?api_key={OPENALEX_API_KEY}"
-    r = requests.get(xml_url, timeout=30)
-    if r.status_code != 200:
-        return []
-
-    root = ET.fromstring(r.content)
-    plain_text = " ".join(" ".join(root.itertext()).split())
-    # Trim to ~16,000 chars (~4,000 tokens) to stay safely below Groq free-tier 8K TPM
-    trimmed_text = plain_text[:16000]
-
-    schema_hint = json.dumps(PaperExtraction.model_json_schema())
-    payload = {
-        "model": "qwen/qwen3.8-27b",
-        "temperature": 0.0,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": f"{EXTRACTION_PROMPT}\nOutput strict JSON matching: {schema_hint}"},
-            {"role": "user", "content": trimmed_text},
-        ],
-    }
-    resp = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-        json=payload,
-        timeout=45,
-    )
-    resp.raise_for_status()
-    raw_json = resp.json()["choices"][0]["message"]["content"]
-    return PaperExtraction.model_validate_json(raw_json).records
+    for model_id in ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]:
+        try:
+            payload = {
+                "model": model_id,
+                "temperature": 0.0,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": EXTRACTION_PROMPT},
+                    {"role": "user", "content": xml_text[:16000]},
+                ],
+            }
+            resp = requests.post(
+                "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=50,
+            )
+            resp.raise_for_status()
+            raw = resp.json()["choices"][0]["message"]["content"]
+            clean_name = model_id.split("/")[-1]
+            return parse_llm_json(raw), f"Auto_GitHub_Groq_{clean_name}_XML"
+        except Exception as e:
+            print(f"    [WARN] Groq {model_id} failed: {e}")
+    return [], ""
 
 
-# --- 6. DETERMINISTIC HYDROMETALLURGICAL PHYSICS GATE ---
-def check_physics(rec: LeachingRecord) -> tuple[bool, str]:
-    if not (0.0 <= rec.extraction_efficiency_pct <= 100.0):
-        return False, f"impossible_yield={rec.extraction_efficiency_pct}"
-    if rec.temp_C is not None and not (-10.0 <= rec.temp_C <= 350.0):
-        return False, f"unphysical_temp_C={rec.temp_C}"
-    if rec.time_min is not None and not (0.0 < rec.time_min <= 43200.0):
-        return False, f"unphysical_time_min={rec.time_min}"
-    if rec.acid_conc_M is not None and not (0.0 <= rec.acid_conc_M <= 20.0):
-        return False, f"unphysical_conc_M={rec.acid_conc_M}"
-    if rec.ls_ratio_mL_g is not None and not (0.5 <= rec.ls_ratio_mL_g <= 2000.0):
-        return False, f"unphysical_ls_ratio={rec.ls_ratio_mL_g}"
-    if rec.leaching_pH is not None and not (-2.0 <= rec.leaching_pH <= 14.0):
-        return False, f"unphysical_pH={rec.leaching_pH}"
-    return True, "ok"
+# --- 8. BUILD CLICKABLE MARKDOWN + CSV REVIEW INDEX ---
+def append_review_index(entry: dict):
+    csv_exists = os.path.exists(REVIEW_INDEX_CSV)
+    with open(REVIEW_INDEX_CSV, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=REVIEW_INDEX_HEADERS)
+        if not csv_exists:
+            w.writeheader()
+        w.writerow(entry)
+
+    # Rebuild clean GitHub-clickable Markdown table from CSV
+    with open(REVIEW_INDEX_CSV, "r", encoding="utf-8") as f:
+        all_rows = list(csv.DictReader(f))
+
+    lines = [
+        "# Automated Paper Verification Index",
+        "",
+        "Click any link below to open the original paper and verify its extracted rows in `data/ree_leaching_master.csv` using `Reference_Citation` and `Source_Locator`.",
+        "",
+        "| # | Citation | Waste Type | Title | Paper Links | Saved Rows | Rejected | Engine | Status |",
+        "|---|---|---|---|---|---:|---:|---|---|",
+    ]
+    for i, r in enumerate(all_rows, 1):
+        safe_title = (r["title"] or "").replace("|", "-")[:80]
+        links = []
+        if r["doi_link"]:
+            links.append(f"[DOI]({r['doi_link']})")
+        if r["pdf_link"]:
+            links.append(f"[PDF]({r['pdf_link']})")
+        if r["openalex_link"]:
+            links.append(f"[OpenAlex]({r['openalex_link']})")
+        link_str = " · ".join(links) if links else "N/A"
+        lines.append(
+            f"| {i} | **{r['citation']}** | {r['waste_type']} | {safe_title} | {link_str} "
+            f"| {r['rows_saved']} | {r['rows_rejected']} | `{r['engine_used']}` | {r['status']} |"
+        )
+
+    with open(REVIEW_INDEX_MD, "w", encoding="utf-8") as mf:
+        mf.write("\n".join(lines) + "\n")
 
 
-# --- 7. MAIN WORKER LOOP WITH PER-PAPER CHECKPOINTING ---
+# --- 9. MAIN WORKER LOOP ---
 def main():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    ensure_47col_master_csv()
+
     if not os.path.exists(CANDIDATES_PATH):
         print("No data/candidates.csv found yet. Run discover_and_triage.py first.")
         return
@@ -169,94 +390,105 @@ def main():
         candidates = list(csv.DictReader(f))
 
     pending = [c for c in candidates if c["openalex_id"] not in extracted_ids]
-    print(f"Found {len(pending)} pending candidate papers. Processing up to {MAX_PAPERS_PER_RUN} this run...")
-
+    print(f"Pending papers for 47-column extraction: {len(pending)} (processing up to {MAX_PAPERS_PER_RUN}).")
     if not pending:
-        print("All candidates already extracted!")
         return
 
-    master_headers = [
-        "openalex_id", "doi", "year", "waste_type", "target_ree", "lixiviant",
-        "acid_conc_M", "temp_C", "time_min", "ls_ratio_mL_g", "leaching_pH",
-        "pretreatment", "extraction_efficiency_pct", "source_evidence", "extractor_engine"
-    ]
-    master_exists = os.path.exists(MASTER_CSV)
-    rejected_exists = os.path.exists(REJECTED_CSV)
-
-    total_clean, total_rejected = 0, 0
+    master_new = not os.path.exists(MASTER_CSV)
+    rej_new = not os.path.exists(REJECTED_CSV)
 
     for paper in pending[:MAX_PAPERS_PER_RUN]:
         oa_id = paper["openalex_id"]
-        print(f"\n--> Extracting {oa_id} | {paper['title'][:70]}...")
+        citation = paper.get("citation") or f"OpenAlex_{oa_id}, {paper.get('year', 'n.d.')}"
+        doi_link = paper.get("doi") or ""
+        pdf_link = paper.get("pdf_url") or ""
+        oa_link = f"[https://openalex.org/](https://openalex.org/){oa_id}"
 
-        pdf_bytes, source_tier = fetch_pdf_bytes(oa_id, paper.get("pdf_url", ""))
-        engine_used = ""
-        records: list[LeachingRecord] = []
+        print(f"\n--> Extracting {oa_id} ({citation}): {paper['title'][:65]}...")
 
-        if pdf_bytes:
-            print(f"    Downloaded {len(pdf_bytes)/1024:.1f} KB PDF via [{source_tier}]")
-            try:
-                records = extract_with_gemini_pdf(pdf_bytes)
-                engine_used = "gemini-3.8-flash-pdf"
-            except Exception as e:
-                print(f"    [FALLBACK] Gemini failed ({e}). Switching to OpenAlex XML + Groq...")
-                try:
-                    records = extract_with_groq_fallback(oa_id)
-                    engine_used = "groq-qwen3.8-27b-xml"
-                except Exception as ge:
-                    print(f"    [ERROR] Groq fallback also failed: {ge}")
-                    continue  # Do not mark as extracted so next run retries
-        else:
-            print("    No valid PDF <20MB available; trying OpenAlex GROBID XML + Groq...")
-            try:
-                records = extract_with_groq_fallback(oa_id)
-                engine_used = "groq-qwen3.8-27b-xml"
-            except Exception as ge:
-                print(f"    [SKIP] Could not fetch PDF or XML: {ge}")
-                extracted_ids.add(oa_id)
-                with open(EXTRACTED_LEDGER, "w", encoding="utf-8") as lf:
-                    json.dump(sorted(extracted_ids), lf, indent=2)
-                continue
+        pdf_bytes, pdf_tier = fetch_pdf_bytes(oa_id, pdf_link)
+        xml_text = "" if pdf_bytes else fetch_grobid_text(oa_id)
 
-        paper_clean, paper_rej = 0, 0
+        raw_records, provenance = [], ""
+        if pdf_bytes or xml_text:
+            raw_records, provenance = extract_with_gemini(pdf_bytes, xml_text)
+
+        if not provenance:
+            if not xml_text:
+                xml_text = fetch_grobid_text(oa_id)
+            raw_records, provenance = extract_with_groq(xml_text)
+
+        if not provenance:
+            print("    [SKIP] Could not fetch PDF/XML or all free APIs rate-limited. Will retry next run.")
+            continue
+
+        saved_count, rej_count = 0, 0
+
         with open(MASTER_CSV, "a", newline="", encoding="utf-8") as mf, \
              open(REJECTED_CSV, "a", newline="", encoding="utf-8") as rf:
-            m_writer = csv.writer(mf)
-            r_writer = csv.writer(rf)
-            if not master_exists:
-                m_writer.writerow(master_headers)
-                master_exists = True
-            if not rejected_exists:
-                r_writer.writerow(master_headers + ["reject_reason"])
-                rejected_exists = True
+            m_writer = csv.DictWriter(mf, fieldnames=FROZEN_47_COLUMNS)
+            r_writer = csv.DictWriter(rf, fieldnames=FROZEN_47_COLUMNS + ["Reject_Reason"])
+            if master_new:
+                m_writer.writeheader()
+                master_new = False
+            if rej_new:
+                r_writer.writeheader()
+                rej_new = False
 
-            for rec in records:
-                ok, reason = check_physics(rec)
-                row = [
-                    oa_id, paper["doi"], paper["year"], paper["waste_type"],
-                    rec.target_ree, rec.lixiviant, rec.acid_conc_M, rec.temp_C,
-                    rec.time_min, rec.ls_ratio_mL_g, rec.leaching_pH,
-                    rec.pretreatment, rec.extraction_efficiency_pct,
-                    rec.source_evidence, engine_used
-                ]
+            for idx, raw in enumerate(raw_records, 1):
+                is_explicit = bool(raw.get("is_explicit_measurement", True))
+
+                # Build exact 47-column dictionary
+                row = {}
+                for col in FROZEN_47_COLUMNS:
+                    if col == "Reference_Citation":
+                        row[col] = citation
+                    elif col == "Journal_DOI_Link":
+                        row[col] = doi_link or oa_link
+                    elif col == "Run_ID":
+                        row[col] = f"{oa_id}_R{idx:02d}"
+                    elif col == "Extraction_Provenance":
+                        row[col] = provenance
+                    elif col in NUMERIC_COLUMNS:
+                        row[col] = to_float(raw.get(col))
+                    else:
+                        val = raw.get(col)
+                        if col == "Material_Type" and not val:
+                            val = paper.get("waste_type", "")
+                        row[col] = "" if val is None else str(val).replace("\n", " ").strip()
+
+                ok, reason = check_physics(row, is_explicit)
                 if ok:
                     m_writer.writerow(row)
-                    paper_clean += 1
+                    saved_count += 1
                 else:
-                    r_writer.writerow(row + [reason])
-                    paper_rej += 1
+                    row["Reject_Reason"] = reason
+                    r_writer.writerow(row)
+                    rej_count += 1
 
-        # Checkpoint immediately after this paper completes
+        status_label = "Extracted" if saved_count > 0 else "No_Valid_Leaching_Rows"
+        append_review_index({
+            "openalex_id": oa_id,
+            "citation": citation,
+            "year": paper.get("year", ""),
+            "waste_type": paper.get("waste_type", ""),
+            "title": paper.get("title", ""),
+            "doi_link": doi_link,
+            "pdf_link": pdf_link,
+            "openalex_link": oa_link,
+            "rows_saved": saved_count,
+            "rows_rejected": rej_count,
+            "engine_used": provenance,
+            "status": status_label,
+            "processed_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        })
+
         extracted_ids.add(oa_id)
         with open(EXTRACTED_LEDGER, "w", encoding="utf-8") as lf:
             json.dump(sorted(extracted_ids), lf, indent=2)
 
-        total_clean += paper_clean
-        total_rejected += paper_rej
-        print(f"    Saved {paper_clean} physics-verified rows ({paper_rej} rejected) via {engine_used}.")
-        time.sleep(6)  # Respect free-tier RPM spacing
-
-    print(f"\nRUN COMPLETE: +{total_clean} verified ML rows | {total_rejected} physics-rejected rows.")
+        print(f"    DONE ({provenance}): +{saved_count} verified 47-col rows | {rej_count} rejected.")
+        time.sleep(6)
 
 
 if __name__ == "__main__":
