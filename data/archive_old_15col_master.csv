@@ -1,0 +1,2 @@
+openalex_id,doi,year,waste_type,target_ree,lixiviant,acid_conc_M,temp_C,time_min,ls_ratio_mL_g,leaching_pH,pretreatment,extraction_efficiency_pct,source_evidence,extractor_engine
+W7226024076,https://doi.org/10.14233/ajchem.2026.36715,2026,NdFeB_Magnet,Sm,HNO3,3.0,60.0,60.0,23.0,,None,100.0,Section 'Analysis of real samples': 'Each sample was treated with 30 mL of 3 M nitric acid... at 60 ºC for 1 h... to solubilize Sm ions' (implied complete dissolution for subsequent analysis),groq-qwen3.8-27b-xml
