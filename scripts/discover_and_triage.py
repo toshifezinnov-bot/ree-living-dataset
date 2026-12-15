@@ -12,6 +12,7 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
 DATA_DIR = "data"
 LEDGER_PATH = os.path.join(DATA_DIR, "processed_dois.json")
+CURSOR_PATH = os.path.join(DATA_DIR, "openalex_cursor.json")
 CANDIDATES_PATH = os.path.join(DATA_DIR, "candidates.csv")
 CANDIDATE_HEADERS = [
     "openalex_id", "citation", "doi", "year", "waste_type", "title", "pdf_url", "reason"
@@ -79,7 +80,6 @@ def build_citation(work: dict) -> str:
 
 
 def ensure_candidate_headers():
-    """Upgrades older candidates.csv files cleanly to include the 'citation' column."""
     if not os.path.exists(CANDIDATES_PATH):
         return
     with open(CANDIDATES_PATH, "r", encoding="utf-8") as f:
@@ -107,7 +107,19 @@ def ensure_candidate_headers():
             })
 
 
-def fetch_openalex_papers(limit: int = 25) -> tuple[list[dict], float]:
+def load_cursor_state() -> dict:
+    if os.path.exists(CURSOR_PATH):
+        with open(CURSOR_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {"next_cursor": "*", "pages_scanned": 0}
+
+
+def save_cursor_state(state: dict):
+    with open(CURSOR_PATH, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+
+
+def fetch_openalex_page(cursor: str, limit: int = 25) -> tuple[list[dict], str | None, float, int]:
     url = "https://api.openalex.org/works"
     params = {
         "search.title_and_abstract": (
@@ -118,13 +130,26 @@ def fetch_openalex_papers(limit: int = 25) -> tuple[list[dict], float]:
         "select": "id,doi,title,publication_year,authorships,best_oa_location,abstract_inverted_index",
         "sort": "publication_date:desc",
         "per_page": limit,
+        "cursor": cursor,
         "api_key": OPENALEX_API_KEY,
     }
     resp = requests.get(url, params=params, timeout=30)
+
+    # Self-heal if a saved cursor expires (HTTP 400): reset cleanly to '*'
+    if resp.status_code == 400 and cursor != "*":
+        print("Saved cursor expired; resetting to '*' from newest papers...")
+        params["cursor"] = "*"
+        resp = requests.get(url, params=params, timeout=30)
+
     resp.raise_for_status()
     payload = resp.json()
-    cost = payload.get("meta", {}).get("cost_usd", 0.0)
-    return payload.get("results", []), cost
+    meta = payload.get("meta") or {}
+    return (
+        payload.get("results", []),
+        meta.get("next_cursor"),
+        meta.get("cost_usd", 0.0),
+        meta.get("count", 0),
+    )
 
 
 def batch_triage_with_gemini(papers: list[dict]) -> list[PaperDecision]:
@@ -167,34 +192,51 @@ def main():
     else:
         processed_ids = set()
 
-    raw_works, query_cost = fetch_openalex_papers(limit=25)
-    print(f"OpenAlex returned {len(raw_works)} works (API cost: ${query_cost:.5f} of $1.00 daily free budget)")
+    cursor_state = load_cursor_state()
+    current_cursor = cursor_state.get("next_cursor") or "*"
 
+    # Walk up to 2 pages per run if Page 1 was already seen, so every run finds fresh papers
     new_papers = []
-    for w in raw_works:
-        work_id = (w.get("id") or "").split("/")[-1]
-        unique_key = (w.get("doi") or work_id).lower().strip()
-        if not unique_key or unique_key in processed_ids:
-            continue
+    for _ in range(2):
+        raw_works, next_cursor, query_cost, total_matching = fetch_openalex_page(current_cursor, limit=25)
+        cursor_state["pages_scanned"] = cursor_state.get("pages_scanned", 0) + 1
+        print(
+            f"OpenAlex page #{cursor_state['pages_scanned']}: fetched {len(raw_works)} of "
+            f"{total_matching} total matching OA papers (cost: ${query_cost:.5f})"
+        )
 
-        abstract = reconstruct_abstract(w.get("abstract_inverted_index"))
-        if len(abstract) < 80:
-            continue
+        # Save next bookmark (or wrap back to '*' once entire archive is scanned)
+        current_cursor = next_cursor if next_cursor else "*"
+        cursor_state["next_cursor"] = current_cursor
+        save_cursor_state(cursor_state)
 
-        oa_loc = w.get("best_oa_location") or {}
-        new_papers.append({
-            "unique_key": unique_key,
-            "openalex_id": work_id,
-            "citation": build_citation(w),
-            "doi": w.get("doi") or "",
-            "year": w.get("publication_year") or "",
-            "title": (w.get("title") or "").replace("\n", " ").strip(),
-            "pdf_url": oa_loc.get("pdf_url") or "",
-            "abstract": abstract,
-        })
+        for w in raw_works:
+            work_id = (w.get("id") or "").split("/")[-1]
+            unique_key = (w.get("doi") or work_id).lower().strip()
+            if not unique_key or unique_key in processed_ids:
+                continue
+
+            abstract = reconstruct_abstract(w.get("abstract_inverted_index"))
+            if len(abstract) < 80:
+                continue
+
+            oa_loc = w.get("best_oa_location") or {}
+            new_papers.append({
+                "unique_key": unique_key,
+                "openalex_id": work_id,
+                "citation": build_citation(w),
+                "doi": w.get("doi") or "",
+                "year": w.get("publication_year") or "",
+                "title": (w.get("title") or "").replace("\n", " ").strip(),
+                "pdf_url": oa_loc.get("pdf_url") or "",
+                "abstract": abstract,
+            })
+
+        if new_papers or not next_cursor:
+            break
 
     if not new_papers:
-        print("No unseen papers in this batch.")
+        print("No unseen papers found on these pages. Cursor has advanced for the next run.")
         return
 
     print(f"Triaging {len(new_papers)} unseen papers via Gemini 3.5 Flash-Lite...")
@@ -233,7 +275,7 @@ def main():
     with open(LEDGER_PATH, "w", encoding="utf-8") as f:
         json.dump(sorted(processed_ids), f, indent=2)
 
-    print(f"\nDONE: Kept {kept_count}/{len(new_papers)} primary leaching papers.")
+    print(f"\nDONE: Kept {kept_count}/{len(new_papers)} primary leaching papers. Total seen: {len(processed_ids)}.")
 
 
 if __name__ == "__main__":
