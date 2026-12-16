@@ -22,7 +22,7 @@ REJECTED_CSV = os.path.join(DATA_DIR, "physics_rejected_47col.csv")
 REVIEW_INDEX_CSV = os.path.join(DATA_DIR, "paper_review_index.csv")
 REVIEW_INDEX_MD = os.path.join(DATA_DIR, "paper_review_index.md")
 
-MAX_PAPERS_PER_RUN = 5
+MAX_PAPERS_PER_RUN = 15
 MAX_INLINE_PDF_BYTES = 20 * 1024 * 1024
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; REE-Research-Harvester/2.0)"}
 
@@ -488,7 +488,7 @@ def main():
             json.dump(sorted(extracted_ids), lf, indent=2)
 
         print(f"    DONE ({provenance}): +{saved_count} verified 47-col rows | {rej_count} rejected.")
-        time.sleep(6)
+        time.sleep(13)
 
 
 if __name__ == "__main__":
