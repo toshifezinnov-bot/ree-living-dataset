@@ -1,4 +1,5 @@
 import csv
+import io
 import json
 import os
 import re
@@ -6,6 +7,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 import requests
+from pypdf import PdfReader
 from google import genai
 from google.genai import types
 
@@ -17,16 +19,21 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 DATA_DIR = "data"
 CANDIDATES_PATH = os.path.join(DATA_DIR, "candidates.csv")
 EXTRACTED_LEDGER = os.path.join(DATA_DIR, "extracted_ids_47col.json")
+UNAVAILABLE_LEDGER = os.path.join(DATA_DIR, "unavailable_pdfs.json")
 MASTER_CSV = os.path.join(DATA_DIR, "ree_leaching_master.csv")
 REJECTED_CSV = os.path.join(DATA_DIR, "physics_rejected_47col.csv")
 REVIEW_INDEX_CSV = os.path.join(DATA_DIR, "paper_review_index.csv")
 REVIEW_INDEX_MD = os.path.join(DATA_DIR, "paper_review_index.md")
 
-MAX_PAPERS_PER_RUN = 15
+TARGET_EXTRACTIONS_PER_RUN = 10   # Stop after 10 actual LLM extractions
+MAX_CANDIDATES_TO_SCAN = 60       # Scan up to 60 candidates so dead links never block the queue
 MAX_INLINE_PDF_BYTES = 20 * 1024 * 1024
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; REE-Research-Harvester/2.0)"}
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/pdf,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
 
-# --- 2. EXACT FROZEN 47-COLUMN ORDER (1-TO-1 MATCH WITH NOTEBOOKLM) ---
+# --- 2. EXACT FROZEN 47-COLUMN ORDER ---
 FROZEN_47_COLUMNS = [
     "Reference_Citation",
     "Journal_DOI_Link",
@@ -92,7 +99,6 @@ REVIEW_INDEX_HEADERS = [
     "rows_rejected", "engine_used", "status", "processed_utc"
 ]
 
-# --- 3. MASTER 47-COLUMN EXTRACTION PROMPT (ANCHORED TO YOUR NOTEBOOKLM RULES) ---
 EXTRACTION_PROMPT = """You are a senior hydrometallurgy data engineer extracting wet-lab Rare Earth Element (REE) leaching trials for a machine learning dataset.
 
 Return a single JSON object with ONE key: "records", whose value is a list of experimental trial objects.
@@ -109,7 +115,7 @@ STRICT UNIT & FIELD RULES:
 - pH_Initial and pH_Final: LEACHING stage pH ONLY (never downstream precipitation or solvent extraction pH).
 - Source_Locator: exact table, figure, or section reference so a human reviewer can verify the row in 10 seconds (e.g., "Table 2, Row 4" or "Section 3.2, Fig. 3").
 - is_explicit_measurement: boolean (true ONLY if recovery % is explicitly measured/reported; false if merely implied/assumed complete dissolution).
-- Extra_Feedstock_KV, Extra_Process_Chem_KV, Extra_Outputs_Selectivity_KV: semicolon-separated key=value pairs for extra details (e.g., "LOI_wt_pct=3.2;XRD_phase=monazite"), or "" if none.
+- Extra_Feedstock_KV, Extra_Process_Chem_KV, Extra_Outputs_Selectivity_KV: semicolon-separated key=value pairs for extra details, or "" if none.
 
 COLUMNS 42-47 (TECHNO-ECONOMIC & ELECTRONIC/INTERACTION ESTIMATES — ZERO TARGET LEAKAGE):
 For each row, estimate relative consumable cost and chemical descriptors using ONLY input conditions (NEVER divide cost by REE_Recovery_pct):
@@ -174,21 +180,6 @@ REQUIRED JSON OBJECT KEYS FOR EACH ITEM IN "records":
 """
 
 
-# --- 4. AUTO-ARCHIVE OLD 15-COLUMN CSV IF PRESENT ---
-def ensure_47col_master_csv():
-    if not os.path.exists(MASTER_CSV):
-        return
-    with open(MASTER_CSV, "r", encoding="utf-8") as f:
-        first_row = next(csv.reader(f), [])
-    if first_row != FROZEN_47_COLUMNS:
-        backup_path = os.path.join(DATA_DIR, "archive_old_15col_master.csv")
-        if os.path.exists(backup_path):
-            os.remove(backup_path)
-        os.rename(MASTER_CSV, backup_path)
-        print(f"Archived old {len(first_row)}-col CSV to {backup_path}. Starting fresh 47-col master CSV.")
-
-
-# --- 5. DEFENSIVE PARSING & PHYSICS GATE ---
 def to_float(val):
     if val is None or isinstance(val, bool):
         return None
@@ -243,30 +234,58 @@ def check_physics(row: dict, is_explicit: bool) -> tuple[bool, str]:
     return True, "ok"
 
 
-# --- 6. TWO-TIER PDF + GROBID XML FETCHERS ---
-def fetch_pdf_bytes(openalex_id: str, publisher_pdf_url: str) -> tuple[bytes | None, str]:
+def fetch_pdf_bytes(openalex_id: str, publisher_pdf_url: str, doi: str) -> tuple[bytes | None, str]:
+    urls_to_try = []
     if publisher_pdf_url:
+        urls_to_try.append(("publisher_direct", publisher_pdf_url, 15))
+    urls_to_try.append(("openalex_cache", f"[https://content.openalex.org/works/](https://content.openalex.org/works/){openalex_id}.pdf?api_key={OPENALEX_API_KEY}", 25))
+
+    # Also query live OpenAlex work metadata if stored pdf_url was empty
+    if not publisher_pdf_url:
         try:
-            r = requests.get(publisher_pdf_url, headers=HEADERS, timeout=25)
-            if r.status_code == 200 and r.content[:5] == b"%PDF-" and len(r.content) <= MAX_INLINE_PDF_BYTES:
-                return r.content, "publisher_direct"
+            meta_r = requests.get(
+                f"[https://api.openalex.org/works/](https://api.openalex.org/works/){openalex_id}",
+                params={"select": "best_oa_location,open_access", "api_key": OPENALEX_API_KEY},
+                timeout=10,
+            )
+            if meta_r.status_code == 200:
+                m = meta_r.json()
+                live_pdf = (m.get("best_oa_location") or {}).get("pdf_url") or (m.get("open_access") or {}).get("oa_url")
+                if live_pdf and live_pdf.endswith(".pdf"):
+                    urls_to_try.insert(0, ("openalex_live_loc", live_pdf, 15))
         except Exception:
             pass
 
-    oa_url = f"[https://content.openalex.org/works/](https://content.openalex.org/works/){openalex_id}.pdf?api_key={OPENALEX_API_KEY}"
-    try:
-        r = requests.get(oa_url, headers=HEADERS, timeout=35)
-        if r.status_code == 200 and r.content[:5] == b"%PDF-" and len(r.content) <= MAX_INLINE_PDF_BYTES:
-            return r.content, "openalex_cache"
-    except Exception:
-        pass
+    for tier, url, t_out in urls_to_try:
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=t_out, allow_redirects=True)
+            if r.status_code == 200 and r.content[:5] == b"%PDF-" and len(r.content) <= MAX_INLINE_PDF_BYTES:
+                return r.content, tier
+        except Exception:
+            pass
     return None, "unavailable"
+
+
+def pdf_bytes_to_text(pdf_bytes: bytes, max_chars: int = 18000) -> str:
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        chunks = []
+        total = 0
+        for page in reader.pages:
+            t = page.extract_text() or ""
+            chunks.append(t)
+            total += len(t)
+            if total >= max_chars:
+                break
+        return " ".join(" ".join(chunks).split())[:max_chars]
+    except Exception:
+        return ""
 
 
 def fetch_grobid_text(openalex_id: str, max_chars: int = 18000) -> str:
     xml_url = f"[https://content.openalex.org/works/](https://content.openalex.org/works/){openalex_id}.grobid-xml?api_key={OPENALEX_API_KEY}"
     try:
-        r = requests.get(xml_url, timeout=30)
+        r = requests.get(xml_url, timeout=20)
         if r.status_code != 200:
             return ""
         root = ET.fromstring(r.content)
@@ -276,34 +295,39 @@ def fetch_grobid_text(openalex_id: str, max_chars: int = 18000) -> str:
         return ""
 
 
-# --- 7. FREE-TIER MULTI-MODEL WATERFALL (GEMINI -> GROQ) ---
-def extract_with_gemini(pdf_bytes: bytes | None, xml_text: str) -> tuple[list[dict], str]:
+def extract_with_gemini(pdf_bytes: bytes | None, plain_text: str) -> tuple[list[dict], str]:
     client = genai.Client(api_key=GEMINI_API_KEY)
     contents = (
         [types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"), EXTRACTION_PROMPT]
         if pdf_bytes
-        else [f"{EXTRACTION_PROMPT}\n\nPAPER TEXT:\n{xml_text}"]
+        else [f"{EXTRACTION_PROMPT}\n\nPAPER TEXT:\n{plain_text}"]
     )
-    mode_tag = "PDF" if pdf_bytes else "XML"
+    mode_tag = "PDF" if pdf_bytes else "TXT"
 
     for model_id in ["gemini-3.8-flash", "gemini-3.5-flash-lite"]:
-        try:
-            resp = client.models.generate_content(
-                model=model_id,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.0,
-                ),
-            )
-            return parse_llm_json(resp.text), f"Auto_GitHub_{model_id}_{mode_tag}"
-        except Exception as e:
-            print(f"    [WARN] {model_id} failed: {e}")
+        for attempt in range(2):  # 1 retry on transient 503 overload
+            try:
+                resp = client.models.generate_content(
+                    model=model_id,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.0,
+                    ),
+                )
+                return parse_llm_json(resp.text), f"Auto_GitHub_{model_id}_{mode_tag}"
+            except Exception as e:
+                err_str = str(e)
+                print(f"    [WARN] {model_id} (try {attempt+1}) failed: {err_str[:140]}")
+                if "503" in err_str and attempt == 0:
+                    time.sleep(8)
+                    continue
+                break
     return [], ""
 
 
-def extract_with_groq(xml_text: str) -> tuple[list[dict], str]:
-    if not GROQ_API_KEY or not xml_text:
+def extract_with_groq(plain_text: str) -> tuple[list[dict], str]:
+    if not GROQ_API_KEY or not plain_text:
         return [], ""
 
     for model_id in ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]:
@@ -314,7 +338,7 @@ def extract_with_groq(xml_text: str) -> tuple[list[dict], str]:
                 "response_format": {"type": "json_object"},
                 "messages": [
                     {"role": "system", "content": EXTRACTION_PROMPT},
-                    {"role": "user", "content": xml_text[:16000]},
+                    {"role": "user", "content": plain_text[:16000]},
                 ],
             }
             resp = requests.post(
@@ -326,13 +350,12 @@ def extract_with_groq(xml_text: str) -> tuple[list[dict], str]:
             resp.raise_for_status()
             raw = resp.json()["choices"][0]["message"]["content"]
             clean_name = model_id.split("/")[-1]
-            return parse_llm_json(raw), f"Auto_GitHub_Groq_{clean_name}_XML"
+            return parse_llm_json(raw), f"Auto_GitHub_Groq_{clean_name}_TXT"
         except Exception as e:
-            print(f"    [WARN] Groq {model_id} failed: {e}")
+            print(f"    [WARN] Groq {model_id} failed: {str(e)[:140]}")
     return [], ""
 
 
-# --- 8. BUILD CLICKABLE MARKDOWN + CSV REVIEW INDEX ---
 def append_review_index(entry: dict):
     csv_exists = os.path.exists(REVIEW_INDEX_CSV)
     with open(REVIEW_INDEX_CSV, "a", newline="", encoding="utf-8") as f:
@@ -341,14 +364,13 @@ def append_review_index(entry: dict):
             w.writeheader()
         w.writerow(entry)
 
-    # Rebuild clean GitHub-clickable Markdown table from CSV
     with open(REVIEW_INDEX_CSV, "r", encoding="utf-8") as f:
         all_rows = list(csv.DictReader(f))
 
     lines = [
         "# Automated Paper Verification Index",
         "",
-        "Click any link below to open the original paper and verify its extracted rows in `data/ree_leaching_master.csv` using `Reference_Citation` and `Source_Locator`.",
+        "Click any link below to open the original paper and verify its extracted rows in `data/ree_leaching_master.csv`.",
         "",
         "| # | Citation | Waste Type | Title | Paper Links | Saved Rows | Rejected | Engine | Status |",
         "|---|---|---|---|---|---:|---:|---|---|",
@@ -372,58 +394,78 @@ def append_review_index(entry: dict):
         mf.write("\n".join(lines) + "\n")
 
 
-# --- 9. MAIN WORKER LOOP ---
+def load_json_set(path: str) -> set[str]:
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return set(json.load(f))
+    return set()
+
+
+def save_json_set(path: str, data: set[str]):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(sorted(data), f, indent=2)
+
+
 def main():
     os.makedirs(DATA_DIR, exist_ok=True)
-    ensure_47col_master_csv()
-
     if not os.path.exists(CANDIDATES_PATH):
-        print("No data/candidates.csv found yet. Run discover_and_triage.py first.")
+        print("No data/candidates.csv found yet.")
         return
 
-    extracted_ids: set[str] = set()
-    if os.path.exists(EXTRACTED_LEDGER):
-        with open(EXTRACTED_LEDGER, "r", encoding="utf-8") as f:
-            extracted_ids = set(json.load(f))
+    extracted_ids = load_json_set(EXTRACTED_LEDGER)
+    unavailable_ids = load_json_set(UNAVAILABLE_LEDGER)
 
     with open(CANDIDATES_PATH, "r", encoding="utf-8") as f:
         candidates = list(csv.DictReader(f))
 
-    pending = [c for c in candidates if c["openalex_id"] not in extracted_ids]
-    print(f"Pending papers for 47-column extraction: {len(pending)} (processing up to {MAX_PAPERS_PER_RUN}).")
+    pending = [
+        c for c in candidates
+        if c["openalex_id"] not in extracted_ids and c["openalex_id"] not in unavailable_ids
+    ]
+    print(f"Pending eligible papers: {len(pending)} (scanning up to {MAX_CANDIDATES_TO_SCAN} to extract {TARGET_EXTRACTIONS_PER_RUN}).")
     if not pending:
         return
 
     master_new = not os.path.exists(MASTER_CSV)
     rej_new = not os.path.exists(REJECTED_CSV)
+    extracted_this_run = 0
+    dead_this_run = 0
 
-    for paper in pending[:MAX_PAPERS_PER_RUN]:
+    for paper in pending[:MAX_CANDIDATES_TO_SCAN]:
+        if extracted_this_run >= TARGET_EXTRACTIONS_PER_RUN:
+            break
+
         oa_id = paper["openalex_id"]
         citation = paper.get("citation") or f"OpenAlex_{oa_id}, {paper.get('year', 'n.d.')}"
         doi_link = paper.get("doi") or ""
         pdf_link = paper.get("pdf_url") or ""
         oa_link = f"[https://openalex.org/](https://openalex.org/){oa_id}"
 
-        print(f"\n--> Extracting {oa_id} ({citation}): {paper['title'][:65]}...")
+        pdf_bytes, pdf_tier = fetch_pdf_bytes(oa_id, pdf_link, doi_link)
+        plain_text = ""
+        if pdf_bytes:
+            plain_text = pdf_bytes_to_text(pdf_bytes)
+        else:
+            plain_text = fetch_grobid_text(oa_id)
 
-        pdf_bytes, pdf_tier = fetch_pdf_bytes(oa_id, pdf_link)
-        xml_text = "" if pdf_bytes else fetch_grobid_text(oa_id)
-
-        raw_records, provenance = [], ""
-        if pdf_bytes or xml_text:
-            raw_records, provenance = extract_with_gemini(pdf_bytes, xml_text)
-
-        if not provenance:
-            if not xml_text:
-                xml_text = fetch_grobid_text(oa_id)
-            raw_records, provenance = extract_with_groq(xml_text)
-
-        if not provenance:
-            print("    [SKIP] Could not fetch PDF/XML or all free APIs rate-limited. Will retry next run.")
+        # If neither PDF nor XML exists on the open web, park it in unavailable_pdfs.json so it stops blocking!
+        if not pdf_bytes and len(plain_text) < 200:
+            dead_this_run += 1
+            unavailable_ids.add(oa_id)
+            save_json_set(UNAVAILABLE_LEDGER, unavailable_ids)
             continue
 
-        saved_count, rej_count = 0, 0
+        print(f"\n--> [{extracted_this_run+1}/{TARGET_EXTRACTIONS_PER_RUN}] Extracting {oa_id} ({citation}) via {pdf_tier or 'grobid_xml'}...")
 
+        raw_records, provenance = extract_with_gemini(pdf_bytes, plain_text)
+        if not provenance and plain_text:
+            raw_records, provenance = extract_with_groq(plain_text)
+
+        if not provenance:
+            print("    [RATE-LIMIT] All free APIs busy right now. Stopping batch cleanly; will resume next run.")
+            break
+
+        saved_count, rej_count = 0, 0
         with open(MASTER_CSV, "a", newline="", encoding="utf-8") as mf, \
              open(REJECTED_CSV, "a", newline="", encoding="utf-8") as rf:
             m_writer = csv.DictWriter(mf, fieldnames=FROZEN_47_COLUMNS)
@@ -432,13 +474,11 @@ def main():
                 m_writer.writeheader()
                 master_new = False
             if rej_new:
-                r_writer.writeheader()
+                r_writer.writerow(FROZEN_47_COLUMNS + ["Reject_Reason"])
                 rej_new = False
 
             for idx, raw in enumerate(raw_records, 1):
                 is_explicit = bool(raw.get("is_explicit_measurement", True))
-
-                # Build exact 47-column dictionary
                 row = {}
                 for col in FROZEN_47_COLUMNS:
                     if col == "Reference_Citation":
@@ -466,7 +506,6 @@ def main():
                     r_writer.writerow(row)
                     rej_count += 1
 
-        status_label = "Extracted" if saved_count > 0 else "No_Valid_Leaching_Rows"
         append_review_index({
             "openalex_id": oa_id,
             "citation": citation,
@@ -479,16 +518,17 @@ def main():
             "rows_saved": saved_count,
             "rows_rejected": rej_count,
             "engine_used": provenance,
-            "status": status_label,
+            "status": "Extracted" if saved_count > 0 else "No_Valid_Leaching_Rows",
             "processed_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         })
 
         extracted_ids.add(oa_id)
-        with open(EXTRACTED_LEDGER, "w", encoding="utf-8") as lf:
-            json.dump(sorted(extracted_ids), lf, indent=2)
-
+        save_json_set(EXTRACTED_LEDGER, extracted_ids)
+        extracted_this_run += 1
         print(f"    DONE ({provenance}): +{saved_count} verified 47-col rows | {rej_count} rejected.")
-        time.sleep(13)
+        time.sleep(13)  # Respects 5 RPM free-tier limit
+
+    print(f"\nSUMMARY: Extracted {extracted_this_run} real papers | Archived {dead_this_run} unavailable PDF links.")
 
 
 if __name__ == "__main__":
