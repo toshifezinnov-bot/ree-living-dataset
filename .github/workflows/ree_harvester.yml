@@ -40,9 +40,8 @@ jobs:
         run: python scripts/extract_pdfs.py
 
       - name: 6. Commit Updated Living Dataset back to GitHub
-        run: |
-          git config user.name "REE Harvester Bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add data/
-          git diff --staged --quiet || git commit -m "data: automated 47-col REE harvest"
-          git push
+       run: |
+        git config user.name "REE Harvester Bot"
+        git config user.email "bot@users.noreply.github.com"
+        git add data/
+       git diff --staged --quiet || (git commit -m "data: automated 47-col REE harvest" && git pull --rebase origin main && git push)
