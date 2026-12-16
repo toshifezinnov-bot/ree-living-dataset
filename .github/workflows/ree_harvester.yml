@@ -1,9 +1,9 @@
 name: REE Living Dataset Harvester
 
 on:
-  workflow_dispatch:  # Manual "Run workflow" button anytime you want an extra batch
+  workflow_dispatch:
   schedule:
-    - cron: '37 */6 * * *'  # Runs automatically 4 times/day (00:37, 06:37, 12:37, 18:37 UTC)
+    - cron: '37 * * * *'  # Runs every hour at :37 past the hour
 
 concurrency:
   group: ree-harvester
