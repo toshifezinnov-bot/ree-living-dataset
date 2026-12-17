@@ -3,11 +3,11 @@ name: REE Living Dataset Harvester
 on:
   workflow_dispatch:
   schedule:
-    - cron: '37 * * * *'  # Runs every hour at :37 past the hour
+    - cron: '37 * * * *'
 
 concurrency:
   group: ree-harvester
-  cancel-in-progress: false  # Queues overlapping runs safely so git push never conflicts
+  cancel-in-progress: false
 
 jobs:
   harvest-and-extract:
@@ -32,7 +32,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python scripts/discover_and_triage.py
 
-      - name: 5. Extract Up to 5 Papers into 47-Column CSV + Paper Index
+      - name: 5. Extract Papers into 47-Column CSV + Paper Index
         env:
           OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -40,8 +40,8 @@ jobs:
         run: python scripts/extract_pdfs.py
 
       - name: 6. Commit Updated Living Dataset back to GitHub
-       run: |
-        git config user.name "REE Harvester Bot"
-        git config user.email "bot@users.noreply.github.com"
-        git add data/
-       git diff --staged --quiet || (git commit -m "data: automated 47-col REE harvest" && git pull --rebase origin main && git push)
+        run: |
+          git config user.name "REE Harvester Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add data/
+          git diff --staged --quiet || (git commit -m "data: automated 47-col REE harvest" && git pull --rebase origin main && git push)
