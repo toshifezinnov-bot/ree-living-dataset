@@ -27,6 +27,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: 4. Discover & Triage Next Unseen OpenAlex Page
+        continue-on-error: true
         env:
           OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
