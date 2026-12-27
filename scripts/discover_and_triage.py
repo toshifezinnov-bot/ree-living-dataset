@@ -126,7 +126,7 @@ def fetch_openalex_page(cursor: str, limit: int = 25) -> tuple[list[dict], str |
             '("rare earth" OR neodymium OR lanthanide) AND leaching '
             'AND ("fly ash" OR "red mud" OR NdFeB OR magnet OR tailings OR phosphogypsum OR "e-waste")'
         ),
-        "filter": "is_oa:true,has_abstract:true,has_content.pdf:true,type:article,publication_year:>2016",
+        "filter": "is_oa:true,has_abstract:true,has_content.pdf:true,type:article,publication_year:>2006",
         "select": "id,doi,title,publication_year,authorships,best_oa_location,abstract_inverted_index",
         "sort": "publication_date:desc",
         "per_page": limit,
