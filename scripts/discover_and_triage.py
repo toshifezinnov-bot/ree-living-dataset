@@ -123,10 +123,15 @@ def fetch_openalex_page(cursor: str, limit: int = 25) -> tuple[list[dict], str |
     url = "https://api.openalex.org/works"
     params = {
         "search.title_and_abstract": (
-            '("rare earth" OR neodymium OR lanthanide) AND leaching '
-            'AND ("fly ash" OR "red mud" OR NdFeB OR magnet OR tailings OR phosphogypsum OR "e-waste")'
+            '("rare earth" OR REE OR REEs OR lanthanide OR neodymium OR praseodymium '
+            'OR dysprosium OR terbium OR samarium OR cerium OR lanthanum OR europium '
+            'OR gadolinium OR yttrium OR scandium) '
+            'AND (leaching OR bioleaching OR hydrometallurgy OR dissolution OR "acid extraction") '
+            'AND (secondary OR waste OR recycling OR "fly ash" OR "red mud" OR "bauxite residue" '
+            'OR NdFeB OR magnet OR tailings OR phosphogypsum OR "e-waste" OR WEEE '
+            'OR slag OR sludge OR phosphor OR catalyst OR battery OR NiMH OR spent OR scrap)'
         ),
-        "filter": "is_oa:true,has_abstract:true,has_content.pdf:true,type:article,publication_year:>2006",
+        "filter": "is_oa:true,has_abstract:true,type:article,publication_year:>2006",
         "select": "id,doi,title,publication_year,authorships,best_oa_location,abstract_inverted_index",
         "sort": "publication_date:desc",
         "per_page": limit,
