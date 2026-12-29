@@ -119,7 +119,7 @@ def save_cursor_state(state: dict):
         json.dump(state, f, indent=2)
 
 
-def fetch_openalex_page(cursor: str, limit: int = 25) -> tuple[list[dict], str | None, float, int]:
+def fetch_openalex_page(cursor: str, limit: int = 50) -> tuple[list[dict], str | None, float, int]:
     url = "https://api.openalex.org/works"
     params = {
         "search.title_and_abstract": (
@@ -131,7 +131,7 @@ def fetch_openalex_page(cursor: str, limit: int = 25) -> tuple[list[dict], str |
             'OR NdFeB OR magnet OR tailings OR phosphogypsum OR "e-waste" OR WEEE '
             'OR slag OR sludge OR phosphor OR catalyst OR battery OR NiMH OR spent OR scrap)'
         ),
-        "filter": "is_oa:true,has_abstract:true,type:article,publication_year:>2006",
+        "filter": "is_oa:true,has_abstract:true,has_content.pdf:true,type:article,publication_year:>2006",
         "select": "id,doi,title,publication_year,authorships,best_oa_location,abstract_inverted_index",
         "sort": "publication_date:desc",
         "per_page": limit,
@@ -203,7 +203,7 @@ def main():
     # Walk up to 2 pages per run if Page 1 was already seen, so every run finds fresh papers
     new_papers = []
     for _ in range(2):
-        raw_works, next_cursor, query_cost, total_matching = fetch_openalex_page(current_cursor, limit=25)
+        raw_works, next_cursor, query_cost, total_matching = fetch_openalex_page(current_cursor, limit=50)
         cursor_state["pages_scanned"] = cursor_state.get("pages_scanned", 0) + 1
         print(
             f"OpenAlex page #{cursor_state['pages_scanned']}: fetched {len(raw_works)} of "
